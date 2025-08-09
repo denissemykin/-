@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Sing Bird — пой и корми птичку</title>
+<style>
+  :root{--bg:#001028;--fg:#eaf2ff;--mut:#a6b1c7;--ok:#5ee2a0;--miss:#ff8a8a;--worm:#79a8ff}
+  *{box-sizing:border-box} body{margin:0;background:linear-gradient(180deg,#001028,#071b3a);color:var(--fg);font-family:system-ui,Segoe UI,Roboto,Arial,sans-serif}
+  header{max-width:980px;margin:0 auto;padding:14px 16px;display:flex;justify-content:space-between;align-items:center;gap:10px}
+  h1{margin:0;font-size:18px}
+  .wrap{max-width:980px;margin:0 auto;padding:0 16px 24px}
+  .card{border:1px solid #223458;background:#0a1840;border-radius:16px;padding:14px;margin-top:14px}
+  .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+  button,select,input[type=range]{border-radius:14px;border:1px solid #2c3f66;background:#132558;color:var(--fg);padding:9px 12px}
+  button.primary{background:#2a8358;border-color:#2a8358}
+  button.warn{background:#8c3b3b;border-color:#8c3b3b}
+  small{color:var(--mut)}
+  canvas{width:100%;max-width:980px;background:#061234;border:1px solid #223458;border-radius:16px}
+  .badge{background:#172246;border:1px solid #2a3b63;border-radius:999px;padding:6px 10px}
+</style>
+</head>
+<body>
+<header>
+  <h1>🎤 Sing Bird — птичка ест «червяков»-ноты</h1>
+  <div class="row">
+    <span class="badge">Очки: <b id="score">0</b></span>
+    <span class="badge">HP: <b id="hp">100</b></span>
+    <span class="badge">Нота: <b id="note">—</b></span>
+  </div>
+</header>
+
+<div class="wrap">
+  <div class="card">
+    <div class="row">
+      <label>Чарт:
+        <select id="chartSel">
+          <option value="flymoon">Frank Sinatra — Fly Me To The Moon (упрощённый чарт)</option>
+          <option value="practice">Практика — узкий диапазон</option>
+        </select>
+      </label>
+      <label>Темп: <input id="tempo" type="range" min="0.7" max="1.3" step="0.05" value="1"> <span id="tempoVal">1.00×</span></label>
+      <label>Громкость оригинала: <input id="vol" type="range" min="0" max="1" step="0.01" value="0.6"></label>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <input id="audioFile" type="file" accept="audio/*">
+      <button id="micBtn">🎙️ Включить микрофон</button>
+      <button id="startBtn" class="primary">▶️ Старт (оригинал + игра)</button>
+      <button id="stopBtn" class="warn">⏹ Стоп</button>
+    </div>
+    <small>⚠️ Треки Фрэнка Синатры защищены авторским правом — **загрузи свой легально приобретённый MP3/OGG**. Мы не вшиваем аудио.</small>
+  </div>
+
+  <div class="card">
+    <canvas id="game" width="980" height="360"></canvas>
+    <div style="margin-top:6px"><small>Правила: пой выше — птичка поднимается, ниже — опускается. Попал в ноту (±30 cents) — «съел» червяка → очки и рост. Промах — HP уменьшается.</small></div>
+  </div>
+</div>
+
+<audio id="player" crossorigin="anonymous"></audio>
+
+<script>
+/* ---------- ЧАРТЫ (упрощённые) ---------- */
+/* Червяк = прямоугольник: высота = нота (MIDI), длина = длительность в секундах */
+const CHARTS = {
+  flymoon: {
+    title: "Fly Me To The Moon (simplified)",
+    bpm: 120,
+    notes: [
+      {t:0.0, note:69, dur:0.6}, {t:0.7, note:71, dur:0.6}, {t:1.4, note:72, dur:0.8},
+      {t:2.4, note:71, dur:0.6}, {t:3.1, note:69, dur:0.6}, {t:3.8, note:67, dur:0.9},
+      {t:5.0, note:69, dur:0.6}, {t:5.7, note:71, dur:0.6}, {t:6.4, note:72, dur:0.8},
+      {t:7.4, note:74, dur:0.8}, {t:8.4, note:72, dur:0.8}, {t:9.4, note:71, dur:0.8},
+    ]
+  },
+  practice: {
+    title: "Practice narrow",
+    bpm: 90,
+    notes: [
+      {t:0.0, note:67, dur:0.8}, {t:1.0, note:69, dur:0.8}, {t:2.0, note:71, dur:0.8}, {t:3.0, note:72, dur:0.8},
+      {t:4.0, note:71, dur:0.8}, {t:5.0, note:69, dur:0.8}, {t:6.0, note:67, dur:1.2},
+    ]
+  }
+};
+
+/* ---------- Вспомогательные ---------- */
+const NOTE_NAMES = ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
+const noteName = f => {
+  const n = Math.round(12*Math.log2(f/440)+69);
+  return isFinite(n) ? NOTE_NAMES[(n%12+12)%12] + (Math.floor(n/12)-1) : '—';
+};
+const midiToFreq = n => 440 * Math.pow(2,(n-69)/12);
+const centsOff = (f,target) => Math.round(1200*Math.log2(f/target));
+
+/* ---------- DOM ---------- */
+const cvs = document.getElementById('game'), ctx = cvs.getContext('2d');
+const micBtn = document.getElementById('micBtn');
+const startBtn = document.getElementById('startBtn');
+const stopBtn = document.getElementById('stopBtn');
+const chartSel = document.getElementById('chartSel');
+const tempo = document.getElementById('tempo'), tempoVal = document.getElementById('tempoVal');
+const vol = document.getElementById('vol');
+const player = document.getElementById('player');
+const audioFile = document.getElementById('audioFile');
+const scoreEl = document.getElementById('score'), hpEl = document.getElementById('hp'), noteEl = document.getElementById('note');
+
+tempo.oninput = ()=> tempoVal.textContent = (+tempo.value).toFixed(2)+"×"; tempo.oninput();
+
+/* ---------- Состояние игры ---------- */
+let state = {
+  running:false, startTime:0, t:0,
+  birdY: cvs.height/2, birdR: 14, score:0, hp:100,
+  worms:[], nextIdx:0, speed: 140, /* px/сек для пролёта */
+  chart: CHARTS[chartSel.value]
+};
+chartSel.onchange = ()=> { state.chart = CHARTS[chartSel.value]; resetGame(); };
+
+/* ---------- Микрофон + питч ---------- */
+let AC, analyser, micStream;
+async function toggleMic(){
+  if (micStream){ micStream.getTracks().forEach(t=>t.stop()); micStream=null; analyser=null; micBtn.textContent="🎙️ Включить микрофон"; return; }
+  try{
+    AC = AC || new (window.AudioContext||window.webkitAudioContext)();
+    micStream = await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true}});
+    const src = AC.createMediaStreamSource(micStream);
+    analyser = AC.createAnalyser(); analyser.fftSize = 2048; src.connect(analyser);
+    micBtn.textContent = "🔇 Выключить микрофон";
+    detectLoop();
+  }catch(e){ alert("Нет доступа к микрофону"); }
+}
+micBtn.onclick = toggleMic;
+
+function detectLoop(){
+  if (!analyser || !AC) return;
+  const buf = new Float32Array(analyser.fftSize);
+  const tick = ()=>{
+    if (!analyser) return;
+    analyser.getFloatTimeDomainData(buf);
+    const f = yin(buf, AC.sampleRate);
+    if (f>0 && f<1200){
+      noteEl.textContent = noteName(f);
+      /* управление птичкой высотой голоса */
+      const n = 12*Math.log2(f/440)+69;
+      const yFromMidi = m => cvs.height - (m-60)* (cvs.height/24); /* маппинг 2 октавы */
+      state.birdY += (yFromMidi(n) - state.birdY)*0.25; /* плавно тянемся к высоте */
+    }
+    requestAnimationFrame(tick);
+  };
+  tick();
+}
+
+/* YIN-подобный питч (стабильнее, чем простая автокорреляция) */
+function yin(buf, sr){
+  const W=buf.length, tauMax=W>>1;
+  const diff = new Float32Array(tauMax);
+  for (let tau=1;tau<tauMax;tau++){
+    let sum=0; for (let i=0;i<tauMax;i++){ const d=buf[i]-buf[i+tau]; sum+=d*d; }
+    diff[tau]=sum;
+  }
+  const cmnd = new Float32Array(tauMax);
+  cmnd[0]=1; let running=0;
+  for (let tau=1;tau<tauMax;tau++){ running+=diff[tau]; cmnd[tau]=diff[tau]*tau/running; }
+  let tau=2; while (tau<tauMax-1 && cmnd[tau]>0.1) tau++;
+  let min=1e9, minTau=-1;
+  for (; tau<tauMax-1; tau++){ if (cmnd[tau]<min){min=cmnd[tau]; minTau=tau;} if (cmnd[tau]>0.2 && minTau>0) break; }
+  if (minTau<0) return -1;
+  return sr/minTau;
+}
+
+/* ---------- Игра ---------- */
+function resetGame(){
+  state.running=false; state.startTime=0; state.t=0;
+  state.score=0; state.hp=100; state.worms=[]; state.nextIdx=0;
+  scoreEl.textContent=0; hpEl.textContent=100;
+  draw();
+}
+function startGame(){
+  resetGame();
+  state.running = true;
+  state.startTime = performance.now()/1000;
+  /* подготовка плеера */
+  if (audioFile.files[0]){
+    const url = URL.createObjectURL(audioFile.files[0]);
+    player.src = url;
+    player.volume = +vol.value;
+    player.play().catch(()=>{});
+  }else{
+    player.pause(); player.src="";
+  }
+  loop();
+}
+function stopGame(){ state.running=false; player.pause(); }
+
+startBtn.onclick = startGame; stopBtn.onclick = stopGame; vol.oninput = ()=> player.volume = +vol.value;
+
+function spawnWormFrom(noteObj){
+  const laneMin = 60, laneMax = 84; /* две октавы */
+  const m = Math.max(laneMin, Math.min(laneMax, noteObj.note));
+  const y = cvs.height - (m - laneMin) * (cvs.height/(laneMax-laneMin));
+  const lenPx = noteObj.dur * state.speed * +tempo.value;
+  state.worms.push({x:cvs.width+20, y:y-6, len:lenPx, note:noteObj.note, eaten:false});
+}
+
+function update(dt){
+  /* спавн червяков по времени чарта */
+  const chart = state.chart.notes;
+  while (state.nextIdx < chart.length && state.t >= chart[state.nextIdx].t*+tempo.value){
+    spawnWormFrom(chart[state.nextIdx]); state.nextIdx++;
+  }
+  /* движение и столкновения */
+  const vx = state.speed * dt;
+  for (let i=state.worms.length-1; i>=0; i--){
+    const w = state.worms[i]; w.x -= vx;
+    const hitX = (w.x < 120+state.birdR) && (w.x+w.len > 80-state.birdR);
+    const hitY = Math.abs(w.y - state.birdY) < 18;
+    const targetF = midiToFreq(w.note);
+    /* если в пределах ±30 cents — считаем «точным» попаданием */
+    /* (когда микрофон молчит, ориентируемся только по вертикали) */
+    let inTune = true;
+    if (analyser && AC){
+      const tmp = new Float32Array(analyser.fftSize); analyser.getFloatTimeDomainData(tmp);
+      const f = yin(tmp, AC.sampleRate);
+      inTune = (f>0) ? Math.abs(centsOff(f,targetF)) <= 30 : hitY;
+    }
+    if (hitX && hitY && inTune){
+      state.score += 5; scoreEl.textContent = state.score;
+      state.birdR = Math.min(28, state.birdR + 0.4);
+      state.worms.splice(i,1);
+    }else if (w.x + w.len < 0){
+      state.hp = Math.max(0, state.hp - 6); hpEl.textContent = state.hp;
+      state.birdR = Math.max(10, state.birdR - 0.8);
+      state.worms.splice(i,1);
+    }
+  }
+}
+function draw(){
+  ctx.clearRect(0,0,cvs.width,cvs.height);
+  /* сетка нот (полосы) */
+  ctx.strokeStyle = "#0f2a66"; ctx.lineWidth = 1;
+  for (let i=0;i<=12;i++){ const y = (i/12)*cvs.height; ctx.beginPath(); ctx.moveTo(0,y); ctx.lineTo(cvs.width,y); ctx.stroke(); }
+  /* червяки */
+  for (const w of state.worms){
+    ctx.fillStyle = "rgba(121,168,255,0.95)";
+    ctx.fillRect(w.x, w.y-5, w.len, 10);
+  }
+  /* птичка */
+  ctx.beginPath(); ctx.fillStyle = "#ffd166"; ctx.arc(100, state.birdY, state.birdR, 0, Math.PI*2); ctx.fill();
+  /* текст */
+  ctx.fillStyle = "rgba(234,242,255,.9)";
+  ctx.fillText("Ешь червяков — держи ноту!", 12, 18);
+}
+let lastTs=0;
+function loop(ts){
+  if (!state.running) { draw(); return; }
+  const now = performance.now()/1000; if (!lastTs) lastTs=now;
+  const dt = now-lastTs; lastTs=now;
+  state.t = now - state.startTime;
+  update(dt); draw();
+  requestAnimationFrame(loop);
+}
+resetGame();
+</script>
+</body>
+</html>
